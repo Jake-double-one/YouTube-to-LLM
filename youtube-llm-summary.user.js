@@ -2,7 +2,7 @@
 // @name         YouTube → LLM Summary
 // @namespace    yt-llm-summary
 // @license      MIT
-// @version      1.4.0
+// @version      1.4.1
 // @description  Buttons below videos and on thumbnail hover that send the video link to ChatGPT, Claude, Grok or DeepSeek (new chat, prompt is pre-filled). Configurable prompt and language.
 // @homepageURL  https://github.com/Jake-double-one/YouTube-to-LLM
 // @supportURL   https://github.com/Jake-double-one/YouTube-to-LLM/issues
@@ -112,6 +112,7 @@
   // color = accent color on hover; icon = optional custom image URL instead of the favicon
   // send = selector of the send button; if it is null or not found, Enter is pressed instead
   // privateUrl = optional URL of a private/temporary chat (adds a checkbox in the settings)
+  // input may list several selectors; the first *visible* match is used
   // Selectors may break when the providers redesign their pages
   const LLMS = {
     chatgpt: {
@@ -135,8 +136,9 @@
       color: '#4b5563',
       url: 'https://grok.com/',
       privateUrl: 'https://grok.com/c#private',
-      input: 'textarea, div[contenteditable="true"]',
-      send: 'button[type="submit"], button[aria-label="Submit"]',
+      input: 'div[data-query-bar-editor], [data-testid="chat-input"] [contenteditable="true"], ' +
+        'div.ProseMirror[contenteditable="true"], textarea, div[contenteditable="true"]',
+      send: 'button[data-testid="chat-submit"], button[data-composer-action="send"], button[type="submit"]',
     },
     deepseek: {
       label: 'DeepSeek',
@@ -796,37 +798,62 @@
     const llm = LLMS[key];
     whenVisible()
       .then(() => waitFor(llm.input, 20000))
-      .then((el) => {
-        window.focus();
-        el.focus();
-        if (el.tagName === 'TEXTAREA') {
-          // set the value in a React-compatible way
-          const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
-          setter.call(el, job.text);
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-        } else {
-          // contenteditable (ProseMirror etc.); execCommand is deprecated, so keep a fallback
-          let ok = false;
-          try { ok = document.execCommand('insertText', false, job.text); } catch { /* ignore */ }
-          if (!ok) {
-            el.textContent = job.text;
-            el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: job.text }));
-          }
+      .then(async (el) => {
+        insertText(el, job.text);
+        // Single-page apps (e.g. Grok's private chat) may re-mount the editor right after
+        // load and drop the text – re-check for a moment and insert again if it is gone.
+        for (let i = 0; i < 5; i++) {
+          await sleep(500);
+          const cur = findVisible(llm.input);
+          if (!cur) continue;
+          el = cur;
+          if (!hasText(el)) insertText(el, job.text);
         }
         if (settings.autoSend) {
-          setTimeout(() => {
-            const btn = llm.send && document.querySelector(llm.send);
-            if (btn) return btn.click();
-            const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
-            el.dispatchEvent(new KeyboardEvent('keydown', opts));
-            el.dispatchEvent(new KeyboardEvent('keyup', opts));
-          }, 800);
+          const btn = llm.send && findVisible(llm.send);
+          if (btn && !btn.disabled) return btn.click();
+          const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+          el.dispatchEvent(new KeyboardEvent('keydown', opts));
+          el.dispatchEvent(new KeyboardEvent('keyup', opts));
         }
       })
       .catch(() => {
         GM_setClipboard(job.text); // fallback only – normally the clipboard is left untouched
         console.warn('[YT→LLM] ' + t('inputNotFound'));
       });
+  }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function hasText(el) {
+    return !!(el.tagName === 'TEXTAREA' ? el.value : el.textContent).trim();
+  }
+
+  function insertText(el, text) {
+    window.focus();
+    el.focus();
+    if (el.tagName === 'TEXTAREA') {
+      // set the value in a React-compatible way
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(el, text);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return;
+    }
+    // contenteditable (ProseMirror etc.): put the caret inside, then insert like typing.
+    // execCommand is deprecated, so keep fallbacks (synthetic paste, then plain DOM).
+    const sel = getSelection();
+    sel.selectAllChildren(el);
+    sel.collapseToEnd();
+    try { document.execCommand('insertText', false, text); } catch { /* ignore */ }
+    if (hasText(el)) return;
+    try {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    } catch { /* ignore */ }
+    if (hasText(el)) return;
+    el.textContent = text;
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
   }
 
   function whenVisible() {
@@ -841,12 +868,17 @@
     });
   }
 
+  // First visible match – a page may contain hidden textareas (captcha, measuring helpers …)
+  function findVisible(selector) {
+    for (const el of document.querySelectorAll(selector)) {
+      if (el.offsetParent !== null) return el;
+    }
+    return null;
+  }
+
   function waitFor(selector, timeout) {
     return new Promise((resolve, reject) => {
-      const found = () => {
-        const el = document.querySelector(selector);
-        return el && el.offsetParent !== null ? el : null;
-      };
+      const found = () => findVisible(selector);
       const now = found();
       if (now) return resolve(now);
       const obs = new MutationObserver(() => {
